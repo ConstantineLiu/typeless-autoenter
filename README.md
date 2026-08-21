@@ -1,3 +1,5 @@
+
+
 # Typeless AutoEnter
 
 [![macOS](https://img.shields.io/badge/platform-macOS-lightgrey)](https://www.apple.com/macos/)
@@ -171,7 +173,7 @@ Useful constants:
 ./toggle.sh
 ```
 
-Sends `SIGUSR1` to toggle without touching the menu bar.
+Sends `SIGUSR1` to toggle without touching the menu bar. It reads the PID from `/tmp/typeless-autoenter.pid`.
 
 ## Customization
 
