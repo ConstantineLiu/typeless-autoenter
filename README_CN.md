@@ -23,6 +23,20 @@ Typeless 识别完语音后通过 `Cmd+V` 粘贴文字，但很多流程还需�
 在 Codex 这类把 `Tab` 作为“排队下一条命令”的界面里，新命令会排在当前执行任务后面。  
 说明：队列语义由目标应用（Codex）提供，本工具负责在合适时机发送按键事件。
 
+## 本次更新（2026-10）
+
+### 功能新增
+
+- **逐字输入（终端）**：在 VS Code、Cursor、Terminal、iTerm2、Ghostty、Warp 里，吞掉 Typeless 的 `Cmd+V`，读出剪贴板，按小段模拟键盘输入。Claude Code 这类终端应用会把粘贴的内容折叠成 `[Pasted text #N +X lines]`，键盘输入不会被折叠。菜单可开关（默认开）
+- 打字期间临时切到 ASCII 输入源，防止中文输入法吞掉模拟按键，打完自动切回
+- 自动回车/Tab 等逐字输入打完后才开始计 500ms
+- 所有开关（自动回车 / 自动 Tab / 逐字输入 / 快捷键监听 / 界面语言）存 `NSUserDefaults`（域 `com.user.typeless-autoenter`），重启后保留
+- 每个快捷键的监听都可以在菜单里单独关掉，不用重新编译
+
+### Bug 修复
+
+- 修复连按快捷键时新 HUD 被上一个 HUD 的淡出动画收走
+
 ## 本次更新（2026-03）
 
 ### 功能新增
@@ -47,6 +61,7 @@ Typeless 识别完语音后通过 `Cmd+V` 粘贴文字，但很多流程还需�
 2. 通过 `CGEvent Tap` 监听系统级键盘事件
 3. 按 PID 过滤，只响应来自 Typeless 的 `Cmd+V`
 4. 等待 500ms（期间如果有新的 `Cmd+V` 则重置计时），然后按当前已开启的动作模拟 Enter 和/或 Tab
+5. 逐字输入开着、前台是终端类应用时，吞掉这次 `Cmd+V`，改为把剪贴板文字逐段打出来；打完才开始第 4 步计时
 
 ## 编译
 
@@ -133,22 +148,9 @@ TYPELESS_UI_LANG=en open TypelessAutoEnter.app
 
 ### 快捷键管理（禁用 / 修改）
 
-编辑 `typeless-autoenter.m` 后重新执行 `./build.sh`。
+禁用快捷键：在菜单栏菜单里关掉对应的「快捷键监听」，不用重新编译；关掉后这个按键会照常传给应用。
 
-禁用单个快捷键：
-
-- 在 `event_callback` 里找到对应分支并注释掉
-- 对应关系：`kVK_Return`（AutoEnter）、`kVK_Tab`（AutoTab）、`kVK_ANSI_Grave`（状态快照）
-
-修改快捷键：
-
-- 保留 `Ctrl + Shift` 修饰键判断
-- 把对应分支里的键常量替换成你希望的新键值
-
-禁用全部全局快捷键：
-
-- 注释掉 `event_callback` 里整段“快捷键处理”逻辑
-- 菜单栏点击开关仍然可用
+修改快捷键：编辑文件开头的 `g_hotkey_keycodes`，然后重新执行 `./build.sh`。`Ctrl + Shift` 修饰键固定不变，菜单文案会自动跟着新键位走。
 
 常用常量：
 

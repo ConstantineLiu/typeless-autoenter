@@ -23,6 +23,20 @@ This release adds a Codex-oriented Tab flow:
 In Codex UIs/workflows where `Tab` means "queue next command", your new command is pushed behind the currently running task.  
 Note: the queue behavior itself is provided by the target app (Codex), while this tool is responsible for sending the key event at the right time.
 
+## What's new (2026-10)
+
+### Features
+
+- **Type Out (Terminals)**: in VS Code, Cursor, Terminal, iTerm2, Ghostty and Warp, the app swallows Typeless's `Cmd+V`, reads the clipboard and types the text in small chunks of synthetic key events. Terminal apps like Claude Code fold pasted input into `[Pasted text #N +X lines]`; typed input is never folded. Toggle it from the menu (on by default)
+- While typing, the input source is temporarily switched to an ASCII layout so a Chinese IME cannot swallow the synthetic keys, then restored
+- Auto Enter/Tab waits until typing has finished, then fires after the usual 500ms
+- All toggles (AutoEnter / AutoTab / Type Out / hotkey listening / UI language) persist across restarts via `NSUserDefaults` (domain `com.user.typeless-autoenter`)
+- Hotkey listening can be turned off per shortcut from the menu, without rebuilding
+
+### Bug fixes
+
+- Fixed a HUD being dismissed by the previous HUD's fade-out when shortcuts are pressed in quick succession
+
 ## What's new (2026-03)
 
 ### Features
@@ -47,6 +61,7 @@ Note: the queue behavior itself is provided by the target app (Codex), while thi
 2. Listens for global `keyDown` events via `CGEvent Tap`
 3. Filters by PID — only reacts to `Cmd+V` from the Typeless process
 4. Waits 500ms (resets if another `Cmd+V` arrives), then simulates enabled key actions (Enter and/or Tab)
+5. With Type Out on and a terminal app in front, the `Cmd+V` is swallowed and the clipboard text is typed instead; step 4 starts after typing ends
 
 ## Build
 
@@ -136,22 +151,9 @@ The `Ctrl + Shift + \`` shortcut is matched by physical keycode (`kVK_ANSI_Grave
 
 ### Shortcut management (disable / modify)
 
-Edit `typeless-autoenter.m`, then rebuild with `./build.sh`.
+Disable a shortcut: turn off its "Hotkey Listen" item in the menu bar menu. No rebuild needed; the key then passes through to the app.
 
-Disable one shortcut:
-
-- Find the matching branch in `event_callback` and comment it out.
-- Examples: `keycode == kVK_Return` (AutoEnter), `keycode == kVK_Tab` (AutoTab), `keycode == kVK_ANSI_Grave` (status snapshot)
-
-Change shortcut key:
-
-- Keep the `Ctrl + Shift` modifier check.
-- Replace the key constant in that branch with the one you want.
-
-Disable all global shortcuts:
-
-- Remove or comment the whole "shortcut handling" block in `event_callback`.
-- The menu items still work.
+Change a shortcut key: edit `g_hotkey_keycodes` near the top of `typeless-autoenter.m`, then rebuild with `./build.sh`. The `Ctrl + Shift` modifier is fixed; the menu labels follow the new key automatically.
 
 Useful constants:
 

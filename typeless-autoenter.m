@@ -1,6 +1,6 @@
 /**
- * [INPUT]:  macOS Cocoa (NSStatusItem, NSVisualEffectView), CoreGraphics CGEvent, libproc
- * [OUTPUT]: 菜单栏守护程序 — 检测 Typeless 输入结束后自动模拟 Enter/Tab，带毛玻璃 HUD 反馈
+ * [INPUT]:  macOS Cocoa (NSStatusItem, NSVisualEffectView, NSPasteboard, NSWorkspace), CoreGraphics CGEvent, Carbon TIS 输入源, libproc
+ * [OUTPUT]: 菜单栏守护程序 — 检测 Typeless 输入结束后自动模拟 Enter/Tab，终端类应用里把 Typeless 的粘贴改为逐字输入，开关存 NSUserDefaults 跨重启保留，带毛玻璃 HUD 反馈
  * [POS]:    Typeless-AutoEnter 的核心程序（菜单栏版本，取代 CLI 版 .c）
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -10,6 +10,7 @@
  *
  *  菜单栏 ↩ 图标 + 毛玻璃 HUD 通知
  *  CGEvent Tap 监听 → PID 过滤 → 500ms 延迟 → 模拟 Enter/Tab
+ *  终端类应用：吞掉 Typeless 的 Cmd+V → 读剪贴板 → 逐字输入（防 Claude Code 折叠粘贴），菜单可开关
  *  Ctrl+Shift+` 显示当前 Enter/Tab 状态
  *  SIGUSR1 / 菜单栏点击 切换开关
  * ================================================================ */
@@ -28,6 +29,24 @@
 
 static volatile int g_enter_enabled = 1;
 static volatile int g_tab_enabled = 0;
+static volatile int g_typeout_enabled = 1;
+static volatile int g_hotkey_enter_enabled = 1;
+static volatile int g_hotkey_tab_enabled = 1;
+static volatile int g_hotkey_status_enabled = 1;
+
+typedef NS_ENUM(int, HotkeySlot) {
+    HotkeySlotEnter = 0,
+    HotkeySlotTab = 1,
+    HotkeySlotStatus = 2,
+    HotkeySlotCount = 3
+};
+
+/* 统一快捷键定义：改这里，事件监听与菜单文案都会自动同步 */
+static CGKeyCode g_hotkey_keycodes[HotkeySlotCount] = {
+    [HotkeySlotEnter] = kVK_Return,
+    [HotkeySlotTab] = kVK_Tab,
+    [HotkeySlotStatus] = kVK_ANSI_Grave
+};
 
 #define MAX_PIDS 16
 static pid_t g_typeless_pids[MAX_PIDS];
@@ -47,6 +66,62 @@ static inline NSString *L(NSString *zh, NSString *en) {
     return g_ui_lang_en ? en : zh;
 }
 
+static inline NSString *hotkey_key_name(CGKeyCode keycode, BOOL english) {
+    switch (keycode) {
+        case kVK_Return: return english ? @"Enter" : @"回车";
+        case kVK_Tab: return @"Tab";
+        case kVK_Space: return english ? @"Space" : @"空格";
+        case kVK_ANSI_Grave: return @"`";
+        default:
+            return [NSString stringWithFormat:@"KeyCode(%d)", (int)keycode];
+    }
+}
+
+static inline NSString *hotkey_combo_name(CGKeyCode keycode, BOOL english) {
+    return [NSString stringWithFormat:@"Ctrl+Shift+%@",
+            hotkey_key_name(keycode, english)];
+}
+
+static inline int has_ctrl_shift_only(CGEventFlags flags) {
+    return (flags & kCGEventFlagMaskControl) &&
+           (flags & kCGEventFlagMaskShift) &&
+           !(flags & kCGEventFlagMaskCommand) &&
+           !(flags & kCGEventFlagMaskAlternate);
+}
+
+static inline int hotkey_matches(CGEventFlags flags, CGKeyCode keycode, HotkeySlot slot) {
+    return has_ctrl_shift_only(flags) && keycode == g_hotkey_keycodes[slot];
+}
+
+/* ================================================================
+ *  设置持久化：所有开关存 NSUserDefaults，启动时读回，没存过的用默认值
+ * ================================================================ */
+
+static const struct { const char *key; volatile int *value; } SETTINGS[] = {
+    { "enter",        &g_enter_enabled },
+    { "tab",          &g_tab_enabled },
+    { "typeout",      &g_typeout_enabled },
+    { "hotkeyEnter",  &g_hotkey_enter_enabled },
+    { "hotkeyTab",    &g_hotkey_tab_enabled },
+    { "hotkeyStatus", &g_hotkey_status_enabled },
+    { "uiLangEn",     &g_ui_lang_en },
+};
+#define SETTINGS_COUNT (sizeof SETTINGS / sizeof SETTINGS[0])
+
+static void load_settings(void) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    for (size_t i = 0; i < SETTINGS_COUNT; i++) {
+        NSString *k = @(SETTINGS[i].key);
+        if ([d objectForKey:k]) *SETTINGS[i].value = [d boolForKey:k];
+    }
+}
+
+static void save_settings(void) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    for (size_t i = 0; i < SETTINGS_COUNT; i++)
+        [d setBool:*SETTINGS[i].value != 0 forKey:@(SETTINGS[i].key)];
+}
+
 static void set_ui_lang_from_token(const char *token) {
     if (!token || !*token) return;
     if (strcasecmp(token, "en") == 0 || strcasecmp(token, "english") == 0) {
@@ -60,8 +135,7 @@ static void set_ui_lang_from_token(const char *token) {
 }
 
 static void init_ui_lang(int argc, const char *argv[]) {
-    /* 默认中文，允许环境变量和启动参数覆盖 */
-    g_ui_lang_en = 0;
+    /* 默认中文（或上次保存的选择），允许环境变量和启动参数覆盖 */
 
     const char *env = getenv("TYPELESS_UI_LANG");
     set_ui_lang_from_token(env);
@@ -194,6 +268,117 @@ static void reset_timer(void) {
 }
 
 /* ================================================================
+ *  逐字输入（终端类应用）
+ *
+ *  Claude Code 把带粘贴标记、或单次超过 800 字的输入折叠成
+ *  [Pasted text #N +X lines]。在终端类应用里吞掉 Typeless 的 Cmd+V，
+ *  趁剪贴板还没被 Typeless 恢复时读出原文，按小段模拟键盘输入：
+ *  文字和换行都走 unicode 按键事件（终端把 "\n" 当换行，不会提交）。
+ *  换行不能单独发 Ctrl+J：它和 unicode 事件在终端里走两条通道，会抢到
+ *  前一段文字前面（实测 VS Code 29 处段落边界错 13 处）。
+ *  一段事件也不能以 "\n" 开头：终端会把整段当回车处理，后面的字丢掉；
+ *  所以切段时换行跟在段尾，下一段从正文开始。
+ *  打字期间临时切到 ASCII 输入源，防止中文输入法吞掉模拟按键。
+ * ================================================================ */
+
+static NSSet<NSString *> *type_out_bundle_ids(void) {
+    static NSSet *ids;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        ids = [NSSet setWithArray:@[
+            @"com.microsoft.VSCode",
+            @"com.todesktop.230313mzl4w4u92",   /* Cursor */
+            @"com.apple.Terminal",
+            @"com.googlecode.iterm2",
+            @"com.mitchellh.ghostty",
+            @"dev.warp.Warp-Stable",
+        ]];
+    });
+    return ids;
+}
+
+static int frontmost_wants_type_out(void) {
+    NSString *bid = NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier;
+    return bid && [type_out_bundle_ids() containsObject:bid];
+}
+
+#define TYPE_CHUNK_UNITS 20          /* CGEventKeyboardSetUnicodeString 单次上限 */
+static const useconds_t TYPE_GAP_US = 3000;
+
+static dispatch_queue_t g_type_queue;
+static int g_type_jobs = 0;                  /* 仅主线程读写 */
+static TISInputSourceRef g_saved_source = NULL;
+
+static void post_unicode(CGEventSourceRef src, NSString *s) {
+    UniChar buf[TYPE_CHUNK_UNITS];
+    [s getCharacters:buf range:NSMakeRange(0, s.length)];
+    for (int down = 1; down >= 0; down--) {
+        CGEventRef e = CGEventCreateKeyboardEvent(src, 0, down);
+        CGEventSetFlags(e, 0);
+        CGEventKeyboardSetUnicodeString(e, s.length, buf);
+        CGEventPost(kCGHIDEventTap, e);
+        CFRelease(e);
+    }
+}
+
+/* 运行在 g_type_queue：按完整字符攒段（不切断 emoji），换行收在段尾 */
+static void type_text(NSString *text) {
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    NSMutableString *chunk = [NSMutableString string];
+    void (^flush)(void) = ^{
+        if (chunk.length == 0) return;
+        post_unicode(src, chunk);
+        [chunk setString:@""];
+        usleep(TYPE_GAP_US);
+    };
+    [text enumerateSubstringsInRange:NSMakeRange(0, text.length)
+                             options:NSStringEnumerationByComposedCharacterSequences
+                          usingBlock:^(NSString *ch, NSRange r1, NSRange r2, BOOL *stop) {
+        (void)r1; (void)r2; (void)stop;
+        if (![ch isEqualToString:@"\n"] && [chunk hasSuffix:@"\n"]) flush();
+        if (chunk.length + ch.length > TYPE_CHUNK_UNITS) flush();
+        [chunk appendString:ch];
+    }];
+    flush();
+    CFRelease(src);
+}
+
+/* 主线程：第一个任务切 ASCII 输入源（返回是否切了），最后一个任务恢复并启动回车定时器 */
+static int begin_typing(void) {
+    if (g_type_jobs++ > 0) return 0;
+    TISInputSourceRef cur = TISCopyCurrentKeyboardInputSource();
+    CFBooleanRef ascii = TISGetInputSourceProperty(cur, kTISPropertyInputSourceIsASCIICapable);
+    if (ascii && CFBooleanGetValue(ascii)) { CFRelease(cur); return 0; }
+    g_saved_source = cur;
+    TISInputSourceRef abc = TISCopyCurrentASCIICapableKeyboardInputSource();
+    TISSelectInputSource(abc);
+    CFRelease(abc);
+    return 1;
+}
+
+static void end_typing(void) {
+    if (--g_type_jobs > 0) return;
+    if (g_saved_source) {
+        TISSelectInputSource(g_saved_source);
+        CFRelease(g_saved_source);
+        g_saved_source = NULL;
+    }
+    if (g_enter_enabled || g_tab_enabled) reset_timer();
+}
+
+static void type_out(NSString *text) {
+    if (!g_type_queue) g_type_queue = dispatch_queue_create("typeless.typeout", DISPATCH_QUEUE_SERIAL);
+    text = [[text stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"]
+                  stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"];
+    int switched = begin_typing();
+    dispatch_async(g_type_queue, ^{
+        if (switched) usleep(50000);   /* 等输入源切换生效 */
+        type_text(text);
+        dispatch_async(dispatch_get_main_queue(), ^{ end_typing(); });
+    });
+}
+
+/* ================================================================
  *  CGEvent Tap 回调
  * ================================================================ */
 
@@ -222,43 +407,41 @@ static CGEventRef event_callback(
         event, kCGKeyboardEventKeycode
     );
     CGEventFlags flags = CGEventGetFlags(event);
-    int ctrl_shift_only =
-        (flags & kCGEventFlagMaskControl) &&
-        (flags & kCGEventFlagMaskShift) &&
-        !(flags & kCGEventFlagMaskCommand) &&
-        !(flags & kCGEventFlagMaskAlternate);
-
-    if (ctrl_shift_only && keycode == kVK_Return) {
+    if (hotkey_matches(flags, keycode, HotkeySlotEnter)) {
+        if (!g_hotkey_enter_enabled) return event;  /* 关闭监听: 不吞键 */
         if (g_toggle_enter_block)
             dispatch_async(dispatch_get_main_queue(), g_toggle_enter_block);
-        return NULL;   /* 吞掉，不传给应用 */
+        return NULL;   /* 命中监听: 吞掉，不传给应用 */
     }
 
-    if (ctrl_shift_only && keycode == kVK_Tab) {
+    if (hotkey_matches(flags, keycode, HotkeySlotTab)) {
+        if (!g_hotkey_tab_enabled) return event;    /* 关闭监听: 不吞键 */
         if (g_toggle_tab_block)
             dispatch_async(dispatch_get_main_queue(), g_toggle_tab_block);
-        return NULL;   /* 吞掉，不传给应用 */
+        return NULL;   /* 命中监听: 吞掉，不传给应用 */
     }
 
-    if (ctrl_shift_only && keycode == kVK_ANSI_Grave) {
+    if (hotkey_matches(flags, keycode, HotkeySlotStatus)) {
+        if (!g_hotkey_status_enabled) return event; /* 关闭监听: 不吞键 */
         if (g_show_status_block)
             dispatch_async(dispatch_get_main_queue(), g_show_status_block);
-        return NULL;   /* 吞掉，不传给应用 */
+        return NULL;   /* 命中监听: 吞掉，不传给应用 */
     }
 
-    /* Typeless 检测 */
-    if (!g_enter_enabled && !g_tab_enabled) return event;
-
+    /* Typeless 检测：它通过 Cmd+V 粘贴文字上屏 */
     pid_t src = (pid_t)CGEventGetIntegerValueField(
         event, kCGEventSourceUnixProcessID
     );
-    if (is_typeless_pid(src)) {
-        /* Typeless 通过 Cmd+V 粘贴文字上屏 */
-        /* 只在检测到 Cmd+V (keycode 0x09) 时启动定时器 */
-        if (keycode == kVK_ANSI_V && (flags & kCGEventFlagMaskCommand))
-            reset_timer();
+    int is_paste = keycode == kVK_ANSI_V && (flags & kCGEventFlagMaskCommand);
+    if (!is_paste || !is_typeless_pid(src)) return event;
+
+    /* 终端类应用：吞掉 Cmd+V 改逐字输入，回车定时器在打完后才启动 */
+    if (g_typeout_enabled && frontmost_wants_type_out()) {
+        NSString *text = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+        if (text.length > 0) { type_out(text); return NULL; }
     }
 
+    if (g_enter_enabled || g_tab_enabled) reset_timer();
     return event;
 }
 
@@ -306,12 +489,17 @@ static void open_accessibility_settings(void) {
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @property (nonatomic, strong) NSMenuItem   *toggleEnterItem;
 @property (nonatomic, strong) NSMenuItem   *toggleTabItem;
+@property (nonatomic, strong) NSMenuItem   *toggleTypeOutItem;
+@property (nonatomic, strong) NSMenuItem   *hotkeyEnterItem;
+@property (nonatomic, strong) NSMenuItem   *hotkeyTabItem;
+@property (nonatomic, strong) NSMenuItem   *hotkeyStatusItem;
 @property (nonatomic, strong) NSMenuItem   *languageItem;
 @property (nonatomic, strong) NSMenuItem   *quitItem;
 @property (nonatomic, strong) HUDWindow    *hudWindow;
 @property (nonatomic, strong) NSTextField  *hudIcon;
 @property (nonatomic, strong) NSTextField  *hudLabel;
 @property (nonatomic, strong) NSTimer      *hudDismissTimer;
+@property (nonatomic)         NSUInteger    hudGeneration;
 @property (nonatomic, strong) NSTimer      *pidRefreshTimer;
 @property (nonatomic)         dispatch_source_t sigSource;
 @end
@@ -342,8 +530,10 @@ static inline BOOL has_enabled_action(void) {
     g_show_status_block = ^{ [weakSelf showStatus:nil]; };
 
     refresh_typeless_pids();
-    NSLog(@"[autoenter] running (pid %d, enter=1, tab=0, ui=%s)",
-          getpid(), g_ui_lang_en ? "en" : "zh");
+    NSLog(@"[autoenter] running (pid %d, enter=%d, tab=%d, typeout=%d, hk-enter=%d, hk-tab=%d, hk-status=%d, ui=%s)",
+          getpid(), g_enter_enabled, g_tab_enabled, g_typeout_enabled,
+          g_hotkey_enter_enabled, g_hotkey_tab_enabled, g_hotkey_status_enabled,
+          g_ui_lang_en ? "en" : "zh");
 }
 
 - (void)applicationWillTerminate:(NSNotification *)n {
@@ -376,6 +566,42 @@ static inline BOOL has_enabled_action(void) {
     self.toggleTabItem.target = self;
     self.toggleTabItem.state  = NSControlStateValueOff;
     [menu addItem:self.toggleTabItem];
+
+    self.toggleTypeOutItem = [[NSMenuItem alloc]
+        initWithTitle:@""
+               action:@selector(toggleTypeOut:)
+        keyEquivalent:@""];
+    self.toggleTypeOutItem.target = self;
+    self.toggleTypeOutItem.state  = NSControlStateValueOn;
+    [menu addItem:self.toggleTypeOutItem];
+
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    self.hotkeyEnterItem = [[NSMenuItem alloc]
+        initWithTitle:@""
+               action:@selector(toggleHotkeyEnter:)
+        keyEquivalent:@""];
+    self.hotkeyEnterItem.target = self;
+    self.hotkeyEnterItem.state  = NSControlStateValueOn;
+    [menu addItem:self.hotkeyEnterItem];
+
+    self.hotkeyTabItem = [[NSMenuItem alloc]
+        initWithTitle:@""
+               action:@selector(toggleHotkeyTab:)
+        keyEquivalent:@""];
+    self.hotkeyTabItem.target = self;
+    self.hotkeyTabItem.state  = NSControlStateValueOn;
+    [menu addItem:self.hotkeyTabItem];
+
+    self.hotkeyStatusItem = [[NSMenuItem alloc]
+        initWithTitle:@""
+               action:@selector(toggleHotkeyStatus:)
+        keyEquivalent:@""];
+    self.hotkeyStatusItem.target = self;
+    self.hotkeyStatusItem.state  = NSControlStateValueOn;
+    [menu addItem:self.hotkeyStatusItem];
+
+    [menu addItem:[NSMenuItem separatorItem]];
 
     self.languageItem = [[NSMenuItem alloc]
         initWithTitle:@""
@@ -455,7 +681,13 @@ static inline BOOL has_enabled_action(void) {
         NSMidY(sf) - wf.size.height / 2
     )];
 
-    self.hudWindow.alphaValue = 1.0;
+    /* 上一次的淡出动画可能还在跑：用 0 时长动画打断它，
+     * 并用代号让旧动画的 completion 不再 orderOut 新弹出的 HUD */
+    NSUInteger gen = ++self.hudGeneration;
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0;
+        self.hudWindow.animator.alphaValue = 1.0;
+    }];
     [self.hudWindow orderFrontRegardless];
 
     /* 1.2s 后淡出 */
@@ -468,7 +700,7 @@ static inline BOOL has_enabled_action(void) {
                 ctx.duration = 0.4;
                 weak.hudWindow.animator.alphaValue = 0.0;
             } completionHandler:^{
-                [weak.hudWindow orderOut:nil];
+                if (weak.hudGeneration == gen) [weak.hudWindow orderOut:nil];
             }];
         }];
 }
@@ -514,8 +746,28 @@ static inline BOOL has_enabled_action(void) {
 /* ---- 切换 ---- */
 
 - (void)refreshLocalizedTexts {
+    NSString *enterComboZh = hotkey_combo_name(g_hotkey_keycodes[HotkeySlotEnter], NO);
+    NSString *enterComboEn = hotkey_combo_name(g_hotkey_keycodes[HotkeySlotEnter], YES);
+    NSString *tabComboZh = hotkey_combo_name(g_hotkey_keycodes[HotkeySlotTab], NO);
+    NSString *tabComboEn = hotkey_combo_name(g_hotkey_keycodes[HotkeySlotTab], YES);
+    NSString *statusComboZh = hotkey_combo_name(g_hotkey_keycodes[HotkeySlotStatus], NO);
+    NSString *statusComboEn = hotkey_combo_name(g_hotkey_keycodes[HotkeySlotStatus], YES);
+
     self.toggleEnterItem.title = L(@"自动回车", @"AutoEnter");
     self.toggleTabItem.title   = L(@"自动 Tab", @"AutoTab");
+    self.toggleTypeOutItem.title = L(@"逐字输入（终端）", @"Type Out (Terminals)");
+    self.hotkeyEnterItem.title = L(
+        [NSString stringWithFormat:@"快捷键监听：%@（自动回车）", enterComboZh],
+        [NSString stringWithFormat:@"Hotkey Listen: %@ (AutoEnter)", enterComboEn]
+    );
+    self.hotkeyTabItem.title = L(
+        [NSString stringWithFormat:@"快捷键监听：%@（自动 Tab）", tabComboZh],
+        [NSString stringWithFormat:@"Hotkey Listen: %@ (AutoTab)", tabComboEn]
+    );
+    self.hotkeyStatusItem.title = L(
+        [NSString stringWithFormat:@"快捷键监听：%@（状态快照）", statusComboZh],
+        [NSString stringWithFormat:@"Hotkey Listen: %@ (Status Snapshot)", statusComboEn]
+    );
     self.languageItem.title    = g_ui_lang_en
         ? @"UI Language: English"
         : @"界面语言：中文";
@@ -653,10 +905,19 @@ static inline BOOL has_enabled_action(void) {
 }
 
 - (void)refreshMenuAndIcon {
-    /* 每次开关变化后都会走这里，把新图标刷新到顶部状态栏 */
+    /* 每次开关变化后都会走这里：刷新顶部状态栏图标，并保存全部开关 */
+    save_settings();
     self.toggleEnterItem.state = g_enter_enabled
         ? NSControlStateValueOn : NSControlStateValueOff;
     self.toggleTabItem.state = g_tab_enabled
+        ? NSControlStateValueOn : NSControlStateValueOff;
+    self.toggleTypeOutItem.state = g_typeout_enabled
+        ? NSControlStateValueOn : NSControlStateValueOff;
+    self.hotkeyEnterItem.state = g_hotkey_enter_enabled
+        ? NSControlStateValueOn : NSControlStateValueOff;
+    self.hotkeyTabItem.state = g_hotkey_tab_enabled
+        ? NSControlStateValueOn : NSControlStateValueOff;
+    self.hotkeyStatusItem.state = g_hotkey_status_enabled
         ? NSControlStateValueOn : NSControlStateValueOff;
 
     self.statusItem.button.title = @"";
@@ -697,6 +958,57 @@ static inline BOOL has_enabled_action(void) {
                         : L(@"自动 Tab 已关闭", @"AutoTab OFF")
                   enabled:g_tab_enabled];
     NSLog(@"[autoenter] tab %s", g_tab_enabled ? "ENABLED" : "DISABLED");
+}
+
+- (void)toggleTypeOut:(id)sender {
+    (void)sender;
+    g_typeout_enabled = !g_typeout_enabled;
+    [self refreshMenuAndIcon];
+    [self showHUDWithIcon:@"⌨"
+                    label:g_typeout_enabled
+                        ? L(@"逐字输入 已开启", @"Type Out ON")
+                        : L(@"逐字输入 已关闭", @"Type Out OFF")
+                  enabled:g_typeout_enabled];
+    NSLog(@"[autoenter] typeout %s", g_typeout_enabled ? "ENABLED" : "DISABLED");
+}
+
+- (void)toggleHotkeyEnter:(id)sender {
+    (void)sender;
+    g_hotkey_enter_enabled = !g_hotkey_enter_enabled;
+    [self refreshMenuAndIcon];
+    [self showHUDWithIcon:@"⌨︎"
+                    label:g_hotkey_enter_enabled
+                        ? L(@"快捷键监听（自动回车）已开启", @"Hotkey Listen (AutoEnter) ON")
+                        : L(@"快捷键监听（自动回车）已关闭", @"Hotkey Listen (AutoEnter) OFF")
+                  enabled:g_hotkey_enter_enabled];
+    NSLog(@"[autoenter] hotkey-enter %s",
+          g_hotkey_enter_enabled ? "ENABLED" : "DISABLED");
+}
+
+- (void)toggleHotkeyTab:(id)sender {
+    (void)sender;
+    g_hotkey_tab_enabled = !g_hotkey_tab_enabled;
+    [self refreshMenuAndIcon];
+    [self showHUDWithIcon:@"⌨︎"
+                    label:g_hotkey_tab_enabled
+                        ? L(@"快捷键监听（自动 Tab）已开启", @"Hotkey Listen (AutoTab) ON")
+                        : L(@"快捷键监听（自动 Tab）已关闭", @"Hotkey Listen (AutoTab) OFF")
+                  enabled:g_hotkey_tab_enabled];
+    NSLog(@"[autoenter] hotkey-tab %s",
+          g_hotkey_tab_enabled ? "ENABLED" : "DISABLED");
+}
+
+- (void)toggleHotkeyStatus:(id)sender {
+    (void)sender;
+    g_hotkey_status_enabled = !g_hotkey_status_enabled;
+    [self refreshMenuAndIcon];
+    [self showHUDWithIcon:@"⌨︎"
+                    label:g_hotkey_status_enabled
+                        ? L(@"快捷键监听（状态快照）已开启", @"Hotkey Listen (Status Snapshot) ON")
+                        : L(@"快捷键监听（状态快照）已关闭", @"Hotkey Listen (Status Snapshot) OFF")
+                  enabled:g_hotkey_status_enabled];
+    NSLog(@"[autoenter] hotkey-status %s",
+          g_hotkey_status_enabled ? "ENABLED" : "DISABLED");
 }
 
 - (void)toggleUILanguage:(id)sender {
@@ -816,6 +1128,7 @@ static inline BOOL has_enabled_action(void) {
  * ================================================================ */
 
 int main(int argc, const char *argv[]) {
+    load_settings();
     init_ui_lang(argc, argv);
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
