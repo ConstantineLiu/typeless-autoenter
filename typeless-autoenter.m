@@ -279,7 +279,15 @@ static void reset_timer(void) {
  *  一段事件也不能以 "\n" 开头：终端会把整段当回车处理，后面的字丢掉；
  *  所以切段时换行跟在段尾，下一段从正文开始。
  *  打字期间临时切到 ASCII 输入源，防止中文输入法吞掉模拟按键。
+ *
+ *  只认 Typeless 自己写的内容：它写入识别结果时带 TransientType 标记，
+ *  约 500ms 后恢复用户原剪贴板时不带（实测 10-12）。读晚了读到的是
+ *  用户自己的剪贴板，没有标记就放行原 Cmd+V，绝不逐字敲出。
  * ================================================================ */
+
+static int pasteboard_from_typeless(NSPasteboard *pb) {
+    return [pb.types containsObject:@"org.nspasteboard.TransientType"];
+}
 
 static NSSet<NSString *> *type_out_bundle_ids(void) {
     static NSSet *ids;
@@ -288,6 +296,7 @@ static NSSet<NSString *> *type_out_bundle_ids(void) {
         ids = [NSSet setWithArray:@[
             @"com.microsoft.VSCode",
             @"com.todesktop.230313mzl4w4u92",   /* Cursor */
+            @"dev.zcode.app",                   /* ZCode */
             @"com.apple.Terminal",
             @"com.googlecode.iterm2",
             @"com.mitchellh.ghostty",
@@ -437,12 +446,39 @@ static CGEventRef event_callback(
 
     /* 终端类应用：吞掉 Cmd+V 改逐字输入，回车定时器在打完后才启动 */
     if (g_typeout_enabled && frontmost_wants_type_out()) {
-        NSString *text = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+        NSPasteboard *pb = NSPasteboard.generalPasteboard;
+        NSString *text = pasteboard_from_typeless(pb) ? [pb stringForType:NSPasteboardTypeString] : nil;
         if (text.length > 0) { type_out(text); return NULL; }
+        NSLog(@"[autoenter] typeout skipped: pasteboard not from Typeless");
     }
 
     if (g_enter_enabled || g_tab_enabled) reset_timer();
     return event;
+}
+
+/* ================================================================
+ *  HUD 定位 — 焦点窗口所在的屏幕
+ *
+ *  CGWindowList 按从前到后排列，前台应用排在最前的普通窗口就是焦点窗口。
+ *  读 bounds 和 owner PID 不需要录屏权限。CG 坐标原点在主屏左上角，
+ *  换算到 Cocoa（主屏左下角）后看窗口中心落在哪块屏幕上。
+ *  前台应用没有窗口（如只剩菜单栏）时退回 mainScreen。
+ * ================================================================ */
+
+static NSScreen *focused_screen(void) {
+    pid_t pid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    NSArray *wins = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    CGFloat primary_h = NSScreen.screens.firstObject.frame.size.height;
+    for (NSDictionary *w in wins) {
+        if ([w[(id)kCGWindowOwnerPID] intValue] != pid || [w[(id)kCGWindowLayer] intValue] != 0) continue;
+        CGRect b;
+        CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)w[(id)kCGWindowBounds], &b);
+        NSPoint c = NSMakePoint(CGRectGetMidX(b), primary_h - CGRectGetMidY(b));
+        for (NSScreen *s in NSScreen.screens)
+            if (NSPointInRect(c, s.frame)) return s;
+    }
+    return NSScreen.mainScreen;
 }
 
 /* ================================================================
@@ -642,6 +678,7 @@ static inline BOOL has_enabled_action(void) {
     self.hudWindow.hasShadow          = YES;
     self.hudWindow.collectionBehavior =
         NSWindowCollectionBehaviorCanJoinAllSpaces |
+        NSWindowCollectionBehaviorFullScreenAuxiliary |   /* also show over full-screen app Spaces */
         NSWindowCollectionBehaviorStationary;
 
     NSVisualEffectView *blur =
@@ -673,8 +710,8 @@ static inline BOOL has_enabled_action(void) {
 }
 
 - (void)presentHUD {
-    /* 居中 */
-    NSRect sf = [NSScreen mainScreen].visibleFrame;
+    /* 在焦点窗口所在的屏幕上居中 */
+    NSRect sf = focused_screen().visibleFrame;
     NSRect wf = self.hudWindow.frame;
     [self.hudWindow setFrameOrigin:NSMakePoint(
         NSMidX(sf) - wf.size.width  / 2,

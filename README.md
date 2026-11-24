@@ -23,11 +23,23 @@ This release adds a Codex-oriented Tab flow:
 In Codex UIs/workflows where `Tab` means "queue next command", your new command is pushed behind the currently running task.  
 Note: the queue behavior itself is provided by the target app (Codex), while this tool is responsible for sending the key event at the right time.
 
+## What's new (2026-11)
+
+### Features
+
+- The HUD now appears on the display that holds your focused window, instead of whichever screen macOS considers "main"
+- Type Out also covers ZCode
+
+### Bug fixes
+
+- Fixed the HUD sometimes not showing up: the shortcut still toggled the state, but the HUD window landed on another Space (e.g. a display showing a full-screen app). The HUD now joins full-screen Spaces too
+- Type Out only types text that Typeless itself wrote to the clipboard (marked with `org.nspasteboard.TransientType`). If the clipboard has already been restored to your own content, the original `Cmd+V` goes through untouched instead of typing out your clipboard
+
 ## What's new (2026-10)
 
 ### Features
 
-- **Type Out (Terminals)**: in VS Code, Cursor, Terminal, iTerm2, Ghostty and Warp, the app swallows Typeless's `Cmd+V`, reads the clipboard and types the text in small chunks of synthetic key events. Terminal apps like Claude Code fold pasted input into `[Pasted text #N +X lines]`; typed input is never folded. Toggle it from the menu (on by default)
+- **Type Out (Terminals)**: in VS Code, Cursor, ZCode, Terminal, iTerm2, Ghostty and Warp, the app swallows Typeless's `Cmd+V`, reads the clipboard and types the text in small chunks of synthetic key events. Terminal apps like Claude Code fold pasted input into `[Pasted text #N +X lines]`; typed input is never folded. Toggle it from the menu (on by default)
 - While typing, the input source is temporarily switched to an ASCII layout so a Chinese IME cannot swallow the synthetic keys, then restored
 - Auto Enter/Tab waits until typing has finished, then fires after the usual 500ms
 - All toggles (AutoEnter / AutoTab / Type Out / hotkey listening / UI language) persist across restarts via `NSUserDefaults` (domain `com.user.typeless-autoenter`)
@@ -145,7 +157,7 @@ A menu bar icon appears (`↩`, `⇥`, or `↩  ⇥`). Click it to toggle `AutoE
 
 `Ctrl + Shift + \`` shows the current state snapshot (`Enter` + `Tab`) without toggling.
 
-A frosted-glass HUD flashes on screen for both toggle and state snapshot actions.
+A frosted-glass HUD flashes on the display holding your focused window for both toggle and state snapshot actions.
 
 The `Ctrl + Shift + \`` shortcut is matched by physical keycode (`kVK_ANSI_Grave`), so it works regardless of current input method (English/Chinese/etc.).
 

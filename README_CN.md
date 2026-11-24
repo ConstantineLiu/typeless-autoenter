@@ -23,11 +23,23 @@ Typeless 识别完语音后通过 `Cmd+V` 粘贴文字，但很多流程还需�
 在 Codex 这类把 `Tab` 作为“排队下一条命令”的界面里，新命令会排在当前执行任务后面。  
 说明：队列语义由目标应用（Codex）提供，本工具负责在合适时机发送按键事件。
 
+## 本次更新（2026-11）
+
+### 功能新增
+
+- HUD 弹在当前焦点窗口所在的显示器上，不再固定弹在系统认定的"主屏"
+- 逐字输入支持 ZCode
+
+### Bug 修复
+
+- 修复 HUD 有时不弹出：快捷键其实已经生效，但 HUD 窗口落在了别的桌面（比如某块屏正开着全屏应用）。现在全屏应用的桌面上也能显示
+- 逐字输入只敲 Typeless 自己写进剪贴板的内容（带 `org.nspasteboard.TransientType` 标记）；剪贴板已经恢复成你自己的内容时，放行原来的 `Cmd+V`，不会把你的剪贴板逐字敲出来
+
 ## 本次更新（2026-10）
 
 ### 功能新增
 
-- **逐字输入（终端）**：在 VS Code、Cursor、Terminal、iTerm2、Ghostty、Warp 里，吞掉 Typeless 的 `Cmd+V`，读出剪贴板，按小段模拟键盘输入。Claude Code 这类终端应用会把粘贴的内容折叠成 `[Pasted text #N +X lines]`，键盘输入不会被折叠。菜单可开关（默认开）
+- **逐字输入（终端）**：在 VS Code、Cursor、ZCode、Terminal、iTerm2、Ghostty、Warp 里，吞掉 Typeless 的 `Cmd+V`，读出剪贴板，按小段模拟键盘输入。Claude Code 这类终端应用会把粘贴的内容折叠成 `[Pasted text #N +X lines]`，键盘输入不会被折叠。菜单可开关（默认开）
 - 打字期间临时切到 ASCII 输入源，防止中文输入法吞掉模拟按键，打完自动切回
 - 自动回车/Tab 等逐字输入打完后才开始计 500ms
 - 所有开关（自动回车 / 自动 Tab / 逐字输入 / 快捷键监听 / 界面语言）存 `NSUserDefaults`（域 `com.user.typeless-autoenter`），重启后保留
@@ -142,7 +154,7 @@ TYPELESS_UI_LANG=en open TypelessAutoEnter.app
 `Ctrl + Shift + Enter` 切换 AutoEnter。  
 `Ctrl + Shift + Tab` 切换 AutoTab。  
 `Ctrl + Shift + \`` 仅显示当前 Enter/Tab 状态（不切换开关）。  
-每次切换和状态查看都会在屏幕中央弹出毛玻璃 HUD。
+每次切换和状态查看都会在焦点窗口所在的屏幕中央弹出毛玻璃 HUD。
 
 `Ctrl + Shift + \`` 使用物理键位 `kVK_ANSI_Grave` 匹配，所以不受中英文输入法切换影响。
 
